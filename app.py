@@ -1,3 +1,4 @@
+
 import os
 import re
 import urllib.parse
@@ -17,36 +18,34 @@ LINKEDIN_AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization"
 LINKEDIN_TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken"
 LINKEDIN_USERINFO_URL = "https://api.linkedin.com/v2/userinfo"
 LINKEDIN_POSTS_URL = "https://api.linkedin.com/rest/posts"
-LINKEDIN_API_VERSION = "202610"
+LINKEDIN_API_VERSION = "202606"
 GROQ_MODEL = "openai/gpt-oss-120b"
 MAX_CHUNK_CHARS = 2950
 
 SYSTEM_PROMPT = """You are an expert LinkedIn SEO and inbound lead-generation copywriter.
 When given a topic, write a high-performing LinkedIn post that follows this exact structure:
-1. Strong 2-line keyword-rich hook at the top to stop the scroll and boost searchability.
-2. Scannable practical insights with short paragraphs, crisp takeaways, and clear structure (avoid walls of text).
-3. A low-friction comment or DM call-to-action (CTA) that invites natural engagement without sounding pushy.
-4. 3 to 5 relevant, targeted hashtags at the very end.
+1. Strong 2-line keyword-rich hook at the top to stop the scroll and maximize searchability.
+2. Scannable practical insights with short paragraphs, clear takeaways, and concrete value.
+3. A low-friction comment or DM call-to-action (CTA) that encourages natural engagement.
+4. 3 to 5 relevant, targeted hashtags at the end.
 
-Write in plain text or standard Markdown without code fences around the whole post. Keep the tone sharp, authoritative, helpful, and human."""
+Write clean copy without wrapping the entire post in code fences. Keep it sharp, credible, and easy to read."""
 
 
-def clean_ascii_secret(value: Optional[str]) -> str:
-    """Strip accidental non-ASCII characters (ord(ch) < 128) to prevent ASCII header encoding errors."""
+def sanitize_ascii(value: Optional[str]) -> str:
     if not value:
         return ""
     return "".join(ch for ch in str(value).strip() if ord(ch) < 128)
 
 
-def get_config() -> Dict[str, str]:
-    """Read secrets strictly from st.secrets with os.environ fallback and ASCII sanitization."""
+def load_config() -> Dict[str, str]:
     keys = [
         "GROQ_API_KEY",
         "LINKEDIN_CLIENT_ID",
         "LINKEDIN_CLIENT_SECRET",
         "LINKEDIN_REDIRECT_URI",
     ]
-    config: Dict[str, str] = {}
+    cfg: Dict[str, str] = {}
     for key in keys:
         raw_val: Optional[str] = None
         try:
@@ -56,231 +55,214 @@ def get_config() -> Dict[str, str]:
             raw_val = None
         if not raw_val:
             raw_val = os.environ.get(key, "")
-        config[key] = clean_ascii_secret(raw_val)
-    return config
+        cfg[key] = sanitize_ascii(raw_val)
+    return cfg
 
 
-def _map_char_range(text: str, start_upper: int, start_lower: int, start_digit: Optional[int] = None) -> str:
-    result: List[str] = []
+def _map_range(text: str, upper_base: int, lower_base: int, digit_base: Optional[int] = None) -> str:
+    out: List[str] = []
     for ch in text:
         code = ord(ch)
         if 65 <= code <= 90:
-            result.append(chr(start_upper + (code - 65)))
+            out.append(chr(upper_base + (code - 65)))
         elif 97 <= code <= 122:
-            result.append(chr(start_lower + (code - 97)))
-        elif start_digit is not None and 48 <= code <= 57:
-            result.append(chr(start_digit + (code - 48)))
+            out.append(chr(lower_base + (code - 97)))
+        elif digit_base is not None and 48 <= code <= 57:
+            out.append(chr(digit_base + (code - 48)))
         else:
-            result.append(ch)
-    return "".join(result)
+            out.append(ch)
+    return "".join(out)
 
 
 def to_sans_bold(text: str) -> str:
-    """Convert ASCII alphanumerics to Unicode Mathematical Sans-Serif Bold (0x1D5D4 / 0x1D5EE / 0x1D7EC)."""
-    return _map_char_range(text, 0x1D5D4, 0x1D5EE, 0x1D7EC)
+    return _map_range(text, 0x1D5D4, 0x1D5EE, 0x1D7EC)
 
 
 def to_sans_italic(text: str) -> str:
-    """Convert ASCII letters to Unicode Mathematical Sans-Serif Italic (0x1D608 / 0x1D622)."""
-    return _map_char_range(text, 0x1D608, 0x1D622, None)
+    return _map_range(text, 0x1D608, 0x1D622, None)
 
 
 def to_sans_bold_italic(text: str) -> str:
-    """Convert ASCII letters to Unicode Mathematical Sans-Serif Bold Italic (0x1D63C / 0x1D656)."""
-    return _map_char_range(text, 0x1D63C, 0x1D656, None)
+    return _map_range(text, 0x1D63C, 0x1D656, None)
 
 
 def format_for_linkedin(text: str) -> str:
-    """Convert Markdown/slash formatting into LinkedIn-compatible Unicode text."""
     if not text:
         return ""
 
-    # Remove fenced code blocks (```...```) and horizontal rules (---, ***, ___)
-    cleaned = re.sub(r"```[a-zA-Z0-9_-]*\n([\s\S]*?)```", r"\1", text)
-    cleaned = re.sub(r"^\s*(?:[-*_]){3,}\s*$", "", cleaned, flags=re.MULTILINE)
+    result = re.sub(r"```[a-zA-Z0-9_-]*\n([\s\S]*?)```", r"\1", text)
+    result = re.sub(r"^\s*(?:[-*_]){3,}\s*$", "", result, flags=re.MULTILINE)
 
-    # Protect https:// URLs while converting //highlighted// tokens
-    url_tokens: Dict[str, str] = {}
+    url_map: Dict[str, str] = {}
 
-    def _protect_url(match: re.Match) -> str:
-        token = f"__LINKEDINURLTOKEN{len(url_tokens)}__"
-        url_tokens[token] = match.group(0)
+    def _stash_url(match: re.Match) -> str:
+        token = f"__LIURLPROTECT{len(url_map)}__"
+        url_map[token] = match.group(0)
         return token
 
-    cleaned = re.sub(r"https?://[^\s<>\"]+", _protect_url, cleaned)
+    result = re.sub(r"https?://[^\s<>\"]+", _stash_url, result)
 
-    # Convert # headings to Unicode Sans-Serif Bold
-    cleaned = re.sub(
+    result = re.sub(
         r"^\s{0,3}#{1,6}\s+(.+?)\s*$",
         lambda m: to_sans_bold(m.group(1).strip()),
-        cleaned,
+        result,
         flags=re.MULTILINE,
     )
-
-    # Convert ***bold italic*** before **bold** and *italic*
-    cleaned = re.sub(
+    result = re.sub(
         r"\*\*\*([^\*\n]+?)\*\*\*",
         lambda m: to_sans_bold_italic(m.group(1).strip()),
-        cleaned,
+        result,
     )
-
-    # Convert **bold**, __bold__, and //highlighted// to Unicode Sans-Serif Bold
-    cleaned = re.sub(
+    result = re.sub(
         r"\*\*([^\*\n]+?)\*\*",
         lambda m: to_sans_bold(m.group(1).strip()),
-        cleaned,
+        result,
     )
-    cleaned = re.sub(
+    result = re.sub(
         r"__([^_\n]+?)__",
         lambda m: to_sans_bold(m.group(1).strip()),
-        cleaned,
+        result,
     )
-    cleaned = re.sub(
+    result = re.sub(
         r"//([^/\n]+?)//",
         lambda m: to_sans_bold(m.group(1).strip()),
-        cleaned,
+        result,
     )
-
-    # Convert *italic* and _italic_ to Unicode Sans-Serif Italic
-    cleaned = re.sub(
+    result = re.sub(
         r"(?<!\*)\*([^\*\n]+?)\*(?!\*)",
         lambda m: to_sans_italic(m.group(1).strip()),
-        cleaned,
+        result,
     )
-    cleaned = re.sub(
+    result = re.sub(
         r"(?<!_)_([^_\n]+?)_(?!_)",
         lambda m: to_sans_italic(m.group(1).strip()),
-        cleaned,
+        result,
     )
+    result = re.sub(r"^\s*[-*]\s+", "• ", result, flags=re.MULTILINE)
 
-    # Convert Markdown bullets (- or *) at start of line into clean '• ' bullets
-    cleaned = re.sub(r"^\s*[-*]\s+", "• ", cleaned, flags=re.MULTILINE)
+    for token, original in url_map.items():
+        result = result.replace(token, original)
 
-    # Restore protected URLs
-    for token, original_url in url_tokens.items():
-        cleaned = cleaned.replace(token, original_url)
-
-    # Collapse excessive blank lines while preserving intentional spacing
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
-    return cleaned
+    result = re.sub(r"\n{3,}", "\n\n", result).strip()
+    return result
 
 
 def split_into_linkedin_chunks(text: str, max_chars: int = MAX_CHUNK_CHARS) -> List[str]:
-    """Split text cleanly along paragraph/sentence boundaries at <= max_chars per chunk."""
-    normalized = text.strip()
-    if not normalized:
+    clean = text.strip()
+    if not clean:
         return []
-    if len(normalized) <= max_chars:
-        return [normalized]
+    if len(clean) <= max_chars:
+        return [clean]
 
-    # Reserve room for a "(1/N) " prefix so total length stays <= max_chars
-    reserve = 12
-    target_len = max(200, max_chars - reserve)
-
-    paragraphs = normalized.split("\n\n")
-    raw_chunks: List[str] = []
+    prefix_budget = 12
+    effective_limit = max(200, max_chars - prefix_budget)
+    paragraphs = clean.split("\n\n")
+    pieces: List[str] = []
     current = ""
 
-    def _split_long_block(block: str) -> List[str]:
-        parts: List[str] = []
-        sentences = re.split(r"(?<=[.!?।])\s+", block)
+    def _split_long_paragraph(para: str) -> List[str]:
+        segments: List[str] = []
+        sentences = re.split(r"(?<=[.!?।])\s+", para)
         buf = ""
         for sent in sentences:
-            if len(sent) > target_len:
+            if len(sent) > effective_limit:
                 if buf:
-                    parts.append(buf.strip())
+                    segments.append(buf.strip())
                     buf = ""
-                for idx in range(0, len(sent), target_len):
-                    parts.append(sent[idx : idx + target_len].strip())
+                for i in range(0, len(sent), effective_limit):
+                    segments.append(sent[i : i + effective_limit].strip())
                 continue
             candidate = f"{buf} {sent}".strip() if buf else sent
-            if len(candidate) <= target_len:
+            if len(candidate) <= effective_limit:
                 buf = candidate
             else:
                 if buf:
-                    parts.append(buf.strip())
+                    segments.append(buf.strip())
                 buf = sent
         if buf:
-            parts.append(buf.strip())
-        return parts
+            segments.append(buf.strip())
+        return segments
 
     for para in paragraphs:
-        para_parts = [para] if len(para) <= target_len else _split_long_block(para)
-        for part in para_parts:
+        sub_parts = [para] if len(para) <= effective_limit else _split_long_paragraph(para)
+        for part in sub_parts:
             candidate = f"{current}\n\n{part}".strip() if current else part
-            if len(candidate) <= target_len:
+            if len(candidate) <= effective_limit:
                 current = candidate
             else:
                 if current:
-                    raw_chunks.append(current)
+                    pieces.append(current)
                 current = part
 
     if current:
-        raw_chunks.append(current)
+        pieces.append(current)
 
-    total = len(raw_chunks)
+    total = len(pieces)
     if total == 1:
-        return raw_chunks
+        return pieces
 
-    labeled_chunks: List[str] = []
-    for idx, chunk in enumerate(raw_chunks, start=1):
-        prefix = f"({idx}/{total}) "
-        labeled = f"{prefix}{chunk}"
-        if len(labeled) > max_chars:
-            labeled = labeled[:max_chars].rstrip()
-        labeled_chunks.append(labeled)
-    return labeled_chunks
+    numbered: List[str] = []
+    for idx, piece in enumerate(pieces, start=1):
+        entry = f"({idx}/{total}) {piece}"
+        if len(entry) > max_chars:
+            entry = entry[:max_chars].rstrip()
+        numbered.append(entry)
+    return numbered
 
 
-def build_linkedin_auth_url(client_id: str, redirect_uri: str, state: str = "linkedin_post_agent") -> str:
-    params = {
+def build_auth_url(client_id: str, redirect_uri: str, state: str = "li_post_agent_auth") -> str:
+    query = {
         "response_type": "code",
         "client_id": client_id,
         "redirect_uri": redirect_uri,
         "state": state,
         "scope": "openid profile w_member_social",
     }
-    return f"{LINKEDIN_AUTH_URL}?{urllib.parse.urlencode(params)}"
+    return f"{LINKEDIN_AUTH_URL}?{urllib.parse.urlencode(query)}"
 
 
-def exchange_code_for_token(
+def exchange_auth_code(
     code: str, client_id: str, client_secret: str, redirect_uri: str
 ) -> Tuple[Optional[Dict], Optional[str]]:
-    payload = {
-        "grant_type": "authorization_code",
-        "code": code,
-        "redirect_uri": redirect_uri,
-        "client_id": client_id,
-        "client_secret": client_secret,
-    }
-    headers = {"Content-Type": "application/x-www-form-urlencoded"}
-    resp = requests.post(LINKEDIN_TOKEN_URL, data=payload, headers=headers, timeout=30)
+    resp = requests.post(
+        LINKEDIN_TOKEN_URL,
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "client_id": client_id,
+            "client_secret": client_secret,
+        },
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        timeout=30,
+    )
     if resp.status_code != 200:
-        return None, f"Token exchange failed (HTTP {resp.status_code}): {resp.text}"
+        return None, f"OAuth token error (HTTP {resp.status_code}): {resp.text}"
     return resp.json(), None
 
 
-def fetch_linkedin_userinfo(access_token: str) -> Tuple[Optional[Dict], Optional[str]]:
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "X-Restli-Protocol-Version": "2.0.0",
-    }
-    resp = requests.get(LINKEDIN_USERINFO_URL, headers=headers, timeout=30)
+def get_userinfo(access_token: str) -> Tuple[Optional[Dict], Optional[str]]:
+    resp = requests.get(
+        LINKEDIN_USERINFO_URL,
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "X-Restli-Protocol-Version": "2.0.0",
+        },
+        timeout=30,
+    )
     if resp.status_code != 200:
-        return None, f"Failed to fetch userinfo (HTTP {resp.status_code}): {resp.text}"
+        return None, f"Userinfo error (HTTP {resp.status_code}): {resp.text}"
     return resp.json(), None
 
 
-def publish_single_linkedin_post(
-    access_token: str, author_urn: str, commentary: str
-) -> Tuple[bool, str]:
+def publish_post_chunk(access_token: str, author_urn: str, commentary: str) -> Tuple[bool, str]:
     headers = {
         "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json",
-        "X-Restli-Protocol-Version": "2.0.0",
         "Linkedin-Version": LINKEDIN_API_VERSION,
+        "X-Restli-Protocol-Version": "2.0.0",
+        "Content-Type": "application/json",
     }
-    payload = {
+    body = {
         "author": author_urn,
         "commentary": commentary,
         "visibility": "PUBLIC",
@@ -292,128 +274,119 @@ def publish_single_linkedin_post(
         "lifecycleState": "PUBLISHED",
         "isReshareDisabledByAuthor": False,
     }
-    resp = requests.post(LINKEDIN_POSTS_URL, json=payload, headers=headers, timeout=30)
+    resp = requests.post(LINKEDIN_POSTS_URL, json=body, headers=headers, timeout=30)
     if 200 <= resp.status_code < 300:
-        post_id = resp.headers.get("x-restli-id", "Published")
-        return True, f"HTTP {resp.status_code} | Post ID: {post_id}"
-    return False, f"HTTP {resp.status_code} | Response: {resp.text}"
+        urn = resp.headers.get("x-restli-id", "created")
+        return True, f"HTTP {resp.status_code} | Post URN: {urn}"
+    return False, f"HTTP {resp.status_code} | Body: {resp.text}"
 
 
-def generate_post_with_groq(api_key: str, topic: str) -> Tuple[Optional[str], Optional[str]]:
+def generate_linkedin_draft(api_key: str, topic: str) -> Tuple[Optional[str], Optional[str]]:
     try:
         client = Groq(api_key=api_key)
         completion = client.chat.completions.create(
             model=GROQ_MODEL,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": f"Write a high-converting LinkedIn post about: {topic.strip()}",
-                },
+                {"role": "user", "content": f"Create a LinkedIn post about: {topic.strip()}"},
             ],
             temperature=0.7,
         )
-        raw_content = completion.choices[0].message.content or ""
-        formatted = format_for_linkedin(raw_content)
-        return formatted, None
+        raw = completion.choices[0].message.content or ""
+        if not raw.strip():
+            return None, "Groq returned an empty response. Try again."
+        return format_for_linkedin(raw), None
     except Exception as exc:
-        return None, f"Groq generation error: {exc}"
+        return None, f"Groq API error: {exc}"
 
 
-def init_session_state() -> None:
+def init_state() -> None:
     defaults = {
-        "li_connected": False,
-        "li_access_token": "",
-        "li_sub": "",
-        "li_author_urn": "",
-        "li_name": "",
-        "draft_post": "",
-        "auth_error": "",
+        "connected": False,
+        "access_token": "",
+        "sub": "",
+        "author_urn": "",
+        "display_name": "",
+        "post_draft_area": "",
+        "oauth_error": "",
     }
-    for k, v in defaults.items():
-        if k not in st.session_state:
-            st.session_state[k] = v
+    for key, val in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = val
 
 
-def handle_oauth_callback(config: Dict[str, str]) -> None:
+def process_oauth_redirect(cfg: Dict[str, str]) -> None:
     code = st.query_params.get("code")
-    oauth_error = st.query_params.get("error")
+    err = st.query_params.get("error")
 
-    if oauth_error:
-        desc = st.query_params.get("error_description", oauth_error)
-        st.session_state.auth_error = f"LinkedIn OAuth error: {desc}"
+    if err:
+        desc = st.query_params.get("error_description", err)
+        st.session_state.oauth_error = f"LinkedIn sign-in failed: {desc}"
         st.query_params.clear()
         st.rerun()
 
-    if code and not st.session_state.li_connected:
-        if not config["LINKEDIN_CLIENT_ID"] or not config["LINKEDIN_CLIENT_SECRET"] or not config["LINKEDIN_REDIRECT_URI"]:
-            st.session_state.auth_error = (
-                "Missing LINKEDIN_CLIENT_ID, LINKEDIN_CLIENT_SECRET, or LINKEDIN_REDIRECT_URI in configuration."
+    if code and not st.session_state.connected:
+        if not cfg["LINKEDIN_CLIENT_ID"] or not cfg["LINKEDIN_CLIENT_SECRET"] or not cfg["LINKEDIN_REDIRECT_URI"]:
+            st.session_state.oauth_error = (
+                "LinkedIn OAuth secrets are missing (LINKEDIN_CLIENT_ID, LINKEDIN_CLIENT_SECRET, LINKEDIN_REDIRECT_URI)."
             )
             st.query_params.clear()
             st.rerun()
 
-        token_data, token_err = exchange_code_for_token(
+        token_json, token_err = exchange_auth_code(
             code=code,
-            client_id=config["LINKEDIN_CLIENT_ID"],
-            client_secret=config["LINKEDIN_CLIENT_SECRET"],
-            redirect_uri=config["LINKEDIN_REDIRECT_URI"],
+            client_id=cfg["LINKEDIN_CLIENT_ID"],
+            client_secret=cfg["LINKEDIN_CLIENT_SECRET"],
+            redirect_uri=cfg["LINKEDIN_REDIRECT_URI"],
         )
-        if token_err or not token_data:
-            st.session_state.auth_error = token_err or "Failed to retrieve LinkedIn access token."
+        if token_err or not token_json:
+            st.session_state.oauth_error = token_err or "Failed to exchange authorization code."
             st.query_params.clear()
             st.rerun()
 
-        access_token = clean_ascii_secret(token_data.get("access_token", ""))
-        userinfo, info_err = fetch_linkedin_userinfo(access_token)
-        if info_err or not userinfo:
-            st.session_state.auth_error = info_err or "Failed to load LinkedIn profile details."
+        token = sanitize_ascii(token_json.get("access_token", ""))
+        info_json, info_err = get_userinfo(token)
+        if info_err or not info_json:
+            st.session_state.oauth_error = info_err or "Failed to fetch LinkedIn user profile."
             st.query_params.clear()
             st.rerun()
 
-        sub = clean_ascii_secret(userinfo.get("sub", ""))
+        sub = sanitize_ascii(info_json.get("sub", ""))
         name = (
-            userinfo.get("name")
-            or f"{userinfo.get('given_name', '')} {userinfo.get('family_name', '')}".strip()
-            or "LinkedIn Member"
+            info_json.get("name")
+            or f"{info_json.get('given_name', '')} {info_json.get('family_name', '')}".strip()
+            or "LinkedIn User"
         )
         if not sub:
-            st.session_state.auth_error = "LinkedIn userinfo response did not include a 'sub' identifier."
+            st.session_state.oauth_error = "LinkedIn userinfo did not return a 'sub' ID."
             st.query_params.clear()
             st.rerun()
 
-        st.session_state.li_connected = True
-        st.session_state.li_access_token = access_token
-        st.session_state.li_sub = sub
-        st.session_state.li_author_urn = f"urn:li:person:{sub}"
-        st.session_state.li_name = name
-        st.session_state.auth_error = ""
+        st.session_state.connected = True
+        st.session_state.access_token = token
+        st.session_state.sub = sub
+        st.session_state.author_urn = f"urn:li:person:{sub}"
+        st.session_state.display_name = name
+        st.session_state.oauth_error = ""
         st.query_params.clear()
         st.rerun()
 
 
-def render_top_connection_bar(config: Dict[str, str]) -> None:
-    if st.session_state.auth_error:
-        st.error(st.session_state.auth_error)
+def render_connection_bar(cfg: Dict[str, str]) -> None:
+    if st.session_state.oauth_error:
+        st.error(st.session_state.oauth_error)
 
-    if not st.session_state.li_connected:
-        has_li_cfg = bool(
-            config["LINKEDIN_CLIENT_ID"] and config["LINKEDIN_REDIRECT_URI"]
-        )
-        if has_li_cfg:
-            auth_url = build_linkedin_auth_url(
-                client_id=config["LINKEDIN_CLIENT_ID"],
-                redirect_uri=config["LINKEDIN_REDIRECT_URI"],
-            )
+    if not st.session_state.connected:
+        ready = bool(cfg["LINKEDIN_CLIENT_ID"] and cfg["LINKEDIN_REDIRECT_URI"])
+        if ready:
+            auth_url = build_auth_url(cfg["LINKEDIN_CLIENT_ID"], cfg["LINKEDIN_REDIRECT_URI"])
             st.link_button(
                 "Connect LinkedIn (Sign in with Google)",
                 url=auth_url,
                 use_container_width=True,
                 type="primary",
             )
-            st.caption(
-                'You can choose **"Sign in with Google"** on LinkedIn\'s login screen.'
-            )
+            st.caption('Tip: You can choose **"Sign in with Google"** on LinkedIn\'s login screen.')
         else:
             st.button(
                 "Connect LinkedIn (Sign in with Google)",
@@ -421,88 +394,87 @@ def render_top_connection_bar(config: Dict[str, str]) -> None:
                 disabled=True,
             )
             st.caption(
-                'LinkedIn OAuth secrets are not configured yet. You can choose **"Sign in with Google"** on LinkedIn\'s login screen once configured.'
+                'Configure LinkedIn secrets to enable login; you can choose **"Sign in with Google"** on LinkedIn\'s login screen.'
             )
     else:
-        col_status, col_action = st.columns([4, 1], vertical_alignment="center")
-        with col_status:
-            st.success(f"Connected to LinkedIn as {st.session_state.li_name}")
-        with col_action:
+        left_col, right_col = st.columns([4, 1], vertical_alignment="center")
+        with left_col:
+            st.success(f"Connected to LinkedIn as {st.session_state.display_name}")
+        with right_col:
             if st.button("Disconnect", use_container_width=True):
-                st.session_state.li_connected = False
-                st.session_state.li_access_token = ""
-                st.session_state.li_sub = ""
-                st.session_state.li_author_urn = ""
-                st.session_state.li_name = ""
+                st.session_state.connected = False
+                st.session_state.access_token = ""
+                st.session_state.sub = ""
+                st.session_state.author_urn = ""
+                st.session_state.display_name = ""
                 st.rerun()
 
 
 def main() -> None:
-    init_session_state()
-    config = get_config()
-    handle_oauth_callback(config)
+    init_state()
+    cfg = load_config()
+    process_oauth_redirect(cfg)
 
     st.title("LinkedIn Post Agent")
-    render_top_connection_bar(config)
+    render_connection_bar(cfg)
 
     st.divider()
 
     topic = st.text_input(
         "Enter your topic",
-        placeholder="e.g., How AI agents automate B2B outbound without sounding robotic",
+        placeholder="e.g., Best techniques for EOT claim",
     )
 
     if st.button("Generate LinkedIn Post", type="primary", use_container_width=True):
         if not topic.strip():
-            st.warning("Please enter a topic first.")
-        elif not config["GROQ_API_KEY"]:
-            st.error("GROQ_API_KEY is missing from Streamlit Secrets / environment.")
+            st.warning("Please enter a topic before generating.")
+        elif not cfg["GROQ_API_KEY"]:
+            st.error("GROQ_API_KEY is missing in Streamlit Secrets.")
         else:
-            with st.spinner("Crafting your LinkedIn post..."):
-                draft, err = generate_post_with_groq(config["GROQ_API_KEY"], topic)
+            with st.spinner("Generating your post..."):
+                draft, err = generate_linkedin_draft(cfg["GROQ_API_KEY"], topic)
             if err:
                 st.error(err)
-            elif draft is not None:
-                st.session_state.draft_post = draft
+            elif draft:
+                st.session_state.post_draft_area = draft
+                st.rerun()
 
-    draft_value = st.text_area(
+    edited_draft = st.text_area(
         "Post Draft",
-        value=st.session_state.draft_post,
         height=320,
-        key="draft_editor",
+        key="post_draft_area",
     )
-    st.session_state.draft_post = draft_value
 
-    char_count = len(draft_value)
-    chunks = split_into_linkedin_chunks(draft_value, MAX_CHUNK_CHARS)
-    if char_count <= 3000:
-        st.caption(f"Character count: {char_count} / 3,000 (publishes as a single post)")
+    char_total = len(edited_draft)
+    planned_chunks = split_into_linkedin_chunks(edited_draft, MAX_CHUNK_CHARS)
+    if char_total <= 3000:
+        st.caption(f"Character count: {char_total} / 3,000 (single post)")
     else:
         st.caption(
-            f"Character count: {char_count} / 3,000+ (automatically splits into {len(chunks)} sequential posts)"
+            f"Character count: {char_total} / 3,000+ (will publish sequentially in {len(planned_chunks)} parts)"
         )
 
-    publish_disabled = (not st.session_state.li_connected) or (not draft_value.strip())
-    if st.button("Publish to LinkedIn", type="primary", use_container_width=True, disabled=publish_disabled):
-        formatted_to_publish = format_for_linkedin(draft_value)
-        publish_chunks = split_into_linkedin_chunks(formatted_to_publish, MAX_CHUNK_CHARS)
+    can_publish = st.session_state.connected and bool(edited_draft.strip())
+    if st.button("Publish to LinkedIn", type="primary", use_container_width=True, disabled=not can_publish):
+        final_text = format_for_linkedin(edited_draft)
+        chunks_to_publish = split_into_linkedin_chunks(final_text, MAX_CHUNK_CHARS)
 
-        all_ok = True
-        for idx, chunk in enumerate(publish_chunks, start=1):
-            label = f"Part {idx}/{len(publish_chunks)}" if len(publish_chunks) > 1 else "Post"
-            ok, detail = publish_single_linkedin_post(
-                access_token=st.session_state.li_access_token,
-                author_urn=st.session_state.li_author_urn,
+        success_all = True
+        for idx, chunk in enumerate(chunks_to_publish, start=1):
+            part_label = f"Part {idx}/{len(chunks_to_publish)}" if len(chunks_to_publish) > 1 else "Post"
+            ok, msg = publish_post_chunk(
+                access_token=st.session_state.access_token,
+                author_urn=st.session_state.author_urn,
                 commentary=chunk,
             )
             if ok:
-                st.success(f"{label} published to LinkedIn ({detail}).")
+                st.success(f"{part_label} published successfully ({msg}).")
             else:
-                all_ok = False
-                st.error(f"{label} failed to publish — {detail}")
+                success_all = False
+                st.error(f"{part_label} failed — {msg}")
                 break
 
-        if all_ok and publish_chunks:
+        if success_all and chunks_to_publish:
             st.balloons()
 
 
